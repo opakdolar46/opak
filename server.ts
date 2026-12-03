@@ -3,11 +3,6 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import {
-  getDefaultAppsScriptConfig,
-  proxyAppsScriptGet,
-  proxyAppsScriptPost,
-} from './api/_appsScriptProxy';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,25 +13,124 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '1mb' }));
 
+function resolveAppsScriptUrl(rawQueryUrl: string): URL {
+  const candidate =
+    rawQueryUrl.trim() || String(process.env.APPS_SCRIPT_URL || '').trim();
+  if (!candidate) {
+    throw new Error('URL Apps Script belum diisi.');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error('Format URL Apps Script tidak valid.');
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    (!parsed.hostname.endsWith('script.google.com') &&
+      !parsed.hostname.endsWith('script.googleusercontent.com'))
+  ) {
+    throw new Error(
+      'URL harus berasal dari domain resmi Google Apps Script (https://script.google.com/...).'
+    );
+  }
+  return parsed;
+}
+
 app.get('/api/config', (_req, res) => {
-  res.json(getDefaultAppsScriptConfig());
+  const defaultUrl = String(process.env.APPS_SCRIPT_URL || '').trim();
+  res.json({
+    hasDefaultScriptUrl: Boolean(defaultUrl),
+  });
 });
 
 app.get('/api/apps-script', async (req, res) => {
-  const result = await proxyAppsScriptGet({
-    rawUrl: String(req.query.url ?? ''),
-    action: typeof req.query.action === 'string' ? req.query.action : undefined,
-    cabang: typeof req.query.cabang === 'string' ? req.query.cabang : undefined,
-  });
-  return res.status(result.status).json(result.body);
+  let targetUrl: URL;
+  try {
+    targetUrl = resolveAppsScriptUrl(String(req.query.url ?? ''));
+  } catch (err) {
+    return res.status(400).json({
+      error:
+        err instanceof Error ? err.message : 'URL Apps Script tidak valid.',
+    });
+  }
+
+  if (typeof req.query.action === 'string' && req.query.action.trim()) {
+    targetUrl.searchParams.set('action', req.query.action.trim());
+  }
+  if (typeof req.query.cabang === 'string' && req.query.cabang.trim()) {
+    targetUrl.searchParams.set('cabang', req.query.cabang.trim());
+  }
+
+  try {
+    const upstream = await fetch(targetUrl.toString(), { redirect: 'follow' });
+    const text = await upstream.text();
+
+    if (
+      upstream.url.includes('accounts.google.com') ||
+      text.trim().startsWith('<!DOCTYPE') ||
+      text.trim().startsWith('<html')
+    ) {
+      return res.status(403).json({
+        error:
+          'Apps Script meminta login atau belum disetel ke "Anyone". Di Apps Script, pilih Deploy -> Kelola deployment -> Who has access: Anyone.',
+      });
+    }
+
+    const json = JSON.parse(text);
+    return res.json(json);
+  } catch (err) {
+    return res.status(500).json({
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Gagal membaca JSON dari endpoint Apps Script.',
+    });
+  }
 });
 
 app.post('/api/apps-script', async (req, res) => {
-  const result = await proxyAppsScriptPost({
-    rawUrl: String(req.query.url ?? ''),
-    payload: req.body ?? {},
-  });
-  return res.status(result.status).json(result.body);
+  let targetUrl: URL;
+  try {
+    targetUrl = resolveAppsScriptUrl(String(req.query.url ?? ''));
+  } catch (err) {
+    return res.status(400).json({
+      error:
+        err instanceof Error ? err.message : 'URL Apps Script tidak valid.',
+    });
+  }
+
+  try {
+    const postEndpoint = `${targetUrl.origin}${targetUrl.pathname}`;
+    const upstream = await fetch(postEndpoint, {
+      method: 'POST',
+      redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(req.body ?? {}),
+    });
+
+    const text = await upstream.text();
+    if (
+      upstream.url.includes('accounts.google.com') ||
+      text.trim().startsWith('<!DOCTYPE') ||
+      text.trim().startsWith('<html')
+    ) {
+      return res.status(403).json({
+        error:
+          'Apps Script meminta login atau belum disetel ke "Anyone". Periksa pengaturan Deploy Web App.',
+      });
+    }
+
+    const json = JSON.parse(text);
+    return res.json(json);
+  } catch (err) {
+    return res.status(500).json({
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Gagal mengirim aksi ke Apps Script.',
+    });
+  }
 });
 
 async function startServer() {

@@ -35,6 +35,20 @@ export function validateAppsScriptUrl(rawUrl: string): string {
   return `${parsed.origin}${parsed.pathname}`;
 }
 
+async function readJsonSafe(res: Response): Promise<Record<string, any>> {
+  const raw = await res.text();
+  try {
+    return JSON.parse(raw) as Record<string, any>;
+  } catch {
+    const preview = raw.trim().slice(0, 140);
+    throw new Error(
+      preview
+        ? `Respons server bukan JSON (HTTP ${res.status}): ${preview}`
+        : `Respons server kosong (HTTP ${res.status}).`
+    );
+  }
+}
+
 export async function fetchDashboardBos(
   scriptUrl: string,
   cabang = 'SEMUA'
@@ -48,7 +62,7 @@ export async function fetchDashboardBos(
   }
 
   const res = await fetch(`/api/apps-script?${params.toString()}`);
-  const body = await res.json();
+  const body = await readJsonSafe(res);
 
   if (!res.ok) {
     throw new Error(
@@ -100,7 +114,7 @@ export async function executeAppsScriptPost(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  const body = await res.json();
+  const body = await readJsonSafe(res);
   if (!res.ok) {
     throw new Error(body?.error ?? `Gagal menyimpan data (status ${res.status}).`);
   }
