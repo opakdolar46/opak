@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0F766E"/>
+  <rect x="24" y="24" width="464" height="464" rx="92" stroke="#14B8A6" stroke-opacity="0.35" stroke-width="4"/>
+  <!-- Minimal bar chart motif in background -->
+  <rect x="112" y="296" width="56" height="104" rx="12" fill="#134E4A"/>
+  <rect x="192" y="232" width="56" height="168" rx="12" fill="#115E59"/>
+  <rect x="272" y="176" width="56" height="224" rx="12" fill="#0D9488"/>
+  <rect x="352" y="112" width="56" height="288" rx="12" fill="#2DD4BF"/>
+  <!-- Bold OD monogram -->
+  <path d="M126 164C126 136 146 116 176 116C206 116 226 136 226 164C226 192 206 212 176 212C146 212 126 192 126 164ZM154 164C154 178 162 188 176 188C190 188 198 178 198 164C198 150 190 140 176 140C162 140 154 150 154 164Z" fill="#FFFFFF"/>
+</svg>

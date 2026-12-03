@@ -1,0 +1,1377 @@
+/**
+ * ============================================================================
+ * OPAK DOLAR — GOOGLE APPS SCRIPT BACKEND v3.0
+ * (Kupas Singkong, Rebus Jagung/Singkong, Setoran Matang, Stok Siap Cetak, & Payroll)
+ * ============================================================================
+ * Cara pasang:
+ * 1. Buka Google Spreadsheet Anda -> Ekstensi -> Apps Script.
+ * 2. Ganti seluruh isi Code.gs dengan skrip v3.0 ini, lalu Simpan (Ctrl+S).
+ * 3. Jalankan fungsi "setupSheetsV3" satu kali (menu Jalankan -> setupSheetsV3)
+ *    agar sheet baru (Log_Persiapan) & kolom tarif kupas/rebus otomatis dibuat.
+ * 4. Klik Terapkan (Deploy) -> Kelola deployment -> Edit (ikon pensil) ->
+ *    Versi: "Versi baru" -> Terapkan! (URL Web App tetap sama).
+ * ============================================================================
+ */
+
+const TZ = 'Asia/Jakarta';
+
+function setupSheetsV3() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  ensureSheet(ss, 'Users', ['user_id', 'username', 'password', 'nama_lengkap', 'role', 'cabang', 'status']);
+  ensureSheet(ss, 'Pengaturan', ['cabang', 'upah_per_kg', 'stok_awal_kg', 'upah_kupas_per_kg', 'upah_rebus_per_kg']);
+  ensureSheet(ss, 'Batch_Produksi', [
+    'batch_id', 'cabang', 'tanggal_mulai', 'tanggal_selesai', 'status',
+    'total_singkong_kg', 'total_jagung_kg', 'singkong_rusak_kg',
+    'hasil_opak_kg', 'hasil_bal', 'sisa_kg', 'upah_per_kg',
+    'total_upah_batch', 'total_hadir_orang_hari', 'upah_per_orang_hari',
+    'keterangan', 'diselesaikan_oleh'
+  ]);
+  ensureSheet(ss, 'Log_Bahan', [
+    'log_id', 'batch_id', 'cabang', 'timestamp', 'diinput_oleh',
+    'sumber_bahan', 'singkong_kg', 'jagung_kg', 'jenis_pengambilan', 'keterangan'
+  ]);
+  ensureSheet(ss, 'Log_Persiapan', [
+    'id_persiapan', 'tanggal', 'cabang', 'tipe_aktivitas', 'jenis_bahan',
+    'berat_sebelum_kupas_kg', 'berat_setelah_kupas_kg', 'berat_setelah_rebus_kg',
+    'susut_kg', 'pekerja_username', 'pekerja_nama', 'is_tanpa_upah',
+    'upah_per_kg', 'total_upah_rp', 'penyetor_sumber', 'status',
+    'diinput_oleh', 'keterangan'
+  ]);
+  ensureSheet(ss, 'Absensi_Upah', [
+    'id_absen', 'batch_id', 'cabang', 'tanggal', 'username',
+    'nama_lengkap', 'jumlah_hari_kerja', 'upah_diterima'
+  ]);
+  ensureSheet(ss, 'Penjualan', [
+    'id_penjualan', 'cabang', 'tanggal', 'pembeli', 'jumlah_bal',
+    'jumlah_kg_eceran', 'total_kg', 'harga_per_kg', 'total_rp',
+    'status_bayar', 'keterangan', 'diinput_oleh'
+  ]);
+  ensureSheet(ss, 'Pengeluaran', [
+    'id_pengeluaran', 'cabang', 'tanggal', 'kategori',
+    'jumlah_rp', 'keterangan', 'diinput_oleh'
+  ]);
+  ensureSheet(ss, 'Kasbon', [
+    'id_kasbon', 'cabang', 'tanggal', 'username', 'nama_lengkap',
+    'jumlah_rp', 'keterangan', 'status', 'diproses_oleh', 'tanggal_proses'
+  ]);
+}
+
+function setupSheetsV2() {
+  setupSheetsV3();
+}
+
+function ensureSheet(ss, name, expectedHeaders) {
+  let sh = ss.getSheetByName(name);
+  if (!sh) {
+    sh = ss.insertSheet(name);
+    sh.getRange(1, 1, 1, expectedHeaders.length).setValues([expectedHeaders]);
+    return sh;
+  }
+  const lastCol = sh.getLastColumn();
+  if (lastCol === 0) {
+    sh.getRange(1, 1, 1, expectedHeaders.length).setValues([expectedHeaders]);
+    return sh;
+  }
+  const existingHeaders = sh.getRange(1, 1, 1, lastCol).getValues()[0].map(h => String(h).trim());
+  expectedHeaders.forEach(h => {
+    if (!existingHeaders.includes(h)) {
+      sh.getRange(1, sh.getLastColumn() + 1).setValue(h);
+    }
+  });
+  return sh;
+}
+
+function doGet(e) {
+  try {
+    const params = (e && e.parameter) ? e.parameter : {};
+    const action = String(params.action || '').trim();
+    const cabang = String(params.cabang || 'Karang Sari').trim();
+    const username = String(params.username || '').trim();
+
+    if (action === 'getInitialData') {
+      return jsonOk(handleGetInitialData(cabang, username));
+    }
+    if (action === 'getDashboardBos') {
+      return jsonOk(handleGetDashboardBos(cabang));
+    }
+    return jsonErr('Action GET tidak dikenali: ' + action);
+  } catch (err) {
+    return jsonErr(err && err.message ? err.message : String(err));
+  }
+}
+
+function doPost(e) {
+  try {
+    const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
+    const body = JSON.parse(raw);
+    const action = String(body.action || '').trim();
+
+    switch (action) {
+      case 'login': return handleLogin(body);
+      case 'createBatch': return handleCreateBatch(body);
+      case 'addMaterial': return handleAddMaterial(body);
+      case 'completeBatch': return handleCompleteBatch(body);
+      case 'createSale': return handleCreateSale(body);
+      case 'markSalePaid': return handleMarkSalePaid(body);
+      case 'deleteSale': return handleDeleteSale(body);
+      case 'createExpense': return handleCreateExpense(body);
+      case 'deleteExpense': return handleDeleteExpense(body);
+      case 'requestKasbon': return handleRequestKasbon(body);
+      case 'processKasbon': return handleProcessKasbon(body);
+      case 'payWorkerSalary': return handlePayWorkerSalary(body);
+      case 'saveBranch': return handleSaveBranch(body);
+      case 'saveUser': return handleSaveUser(body);
+      case 'recordKupas': return handleRecordKupas(body);
+      case 'recordRebus': return handleRecordRebus(body);
+      case 'finalizeRebus': return handleFinalizeRebus(body);
+      case 'recordSetoranMatang': return handleRecordSetoranMatang(body);
+      case 'transferStokBahan': return handleTransferStokBahan(body);
+      case 'deletePersiapan': return handleDeletePersiapan(body);
+      default: return jsonErr('Action POST tidak dikenali: ' + action);
+    }
+  } catch (err) {
+    return jsonErr(err && err.message ? err.message : String(err));
+  }
+}
+
+/* ==================== AUTH ==================== */
+function handleLogin(body) {
+  const username = String(body.username || '').trim().toLowerCase();
+  const password = String(body.password || '');
+  const users = readSheetObjects('Users');
+  const found = users.find(u =>
+    String(u.username || '').trim().toLowerCase() === username &&
+    String(u.password || '') === password
+  );
+  if (!found) return jsonErr('Username atau password salah');
+  if (String(found.status || 'AKTIF').toUpperCase() !== 'AKTIF') {
+    return jsonErr('Akun Anda sedang dinonaktifkan oleh Bos');
+  }
+  return jsonOk({
+    user_id: found.user_id,
+    username: found.username,
+    nama_lengkap: found.nama_lengkap || found.username,
+    role: String(found.role || 'KARYAWAN').toUpperCase(),
+    cabang: found.cabang || 'Karang Sari'
+  });
+}
+
+/* ==================== INITIAL DATA (KARYAWAN, PERSIAPAN & UMUM) ==================== */
+function handleGetInitialData(cabang, username) {
+  const allBatches = readSheetObjects('Batch_Produksi');
+  const allUsers = readSheetObjects('Users');
+  const allLogs = safeReadSheetObjects('Log_Bahan');
+  const allBranches = readSheetObjects('Pengaturan');
+  const allSales = safeReadSheetObjects('Penjualan');
+  const allPersiapan = safeReadSheetObjects('Log_Persiapan');
+
+  const isAll = cabang.toUpperCase() === 'SEMUA';
+  const cabangBatches = isAll
+    ? allBatches
+    : allBatches.filter(b => eqIgnoreCase(b.cabang, cabang));
+
+  const activeBatches = cabangBatches.filter(b => String(b.status || '').toUpperCase() === 'PROSES');
+
+  const activePrintWorkers = allUsers.filter(u =>
+    String(u.status || 'AKTIF').toUpperCase() === 'AKTIF' &&
+    String(u.role || '').toUpperCase() === 'KARYAWAN'
+  );
+
+  const activePrepWorkers = allUsers.filter(u =>
+    String(u.status || 'AKTIF').toUpperCase() === 'AKTIF' &&
+    ['PERSIAPAN', 'KARYAWAN'].includes(String(u.role || '').toUpperCase())
+  );
+
+  const karyawanList = (isAll
+    ? activePrintWorkers
+    : activePrintWorkers.filter(u => eqIgnoreCase(u.cabang, cabang))
+  ).map(mapWorkerItem);
+
+  const karyawanBantuanList = (isAll
+    ? []
+    : activePrintWorkers.filter(u => !eqIgnoreCase(u.cabang, cabang))
+  ).map(mapWorkerItem);
+
+  const persiapanWorkers = activePrepWorkers.map(mapWorkerItem);
+
+  const recentLogs = (isAll ? allLogs : allLogs.filter(l => eqIgnoreCase(l.cabang, cabang)))
+    .slice(-40)
+    .reverse();
+
+  const cabangList = allBranches.map(mapCabangConfig);
+
+  const penjualanList = (isAll ? allSales : allSales.filter(s => eqIgnoreCase(s.cabang, cabang)))
+    .slice()
+    .reverse();
+
+  const stokTersediaKg = computeBranchStock(cabang, allBranches, allBatches, allSales);
+  const stokBahan = computeMaterialStock(cabang, allPersiapan, allLogs);
+  const persiapanList = enrichPersiapanList(
+    isAll ? allPersiapan : allPersiapan.filter(p => eqIgnoreCase(p.cabang, cabang) || eqIgnoreCase(p.penyetor_sumber, cabang)),
+    allLogs
+  );
+
+  const wallet = username ? buildWorkerWallet(username) : {
+    total_upah_rp: 0, total_bon_disetujui_rp: 0, saldo_tersedia_rp: 0, transaksi_list: []
+  };
+
+  return {
+    active_batches: activeBatches,
+    karyawan_list: karyawanList,
+    karyawan_bantuan_list: karyawanBantuanList,
+    persiapan_workers_list: persiapanWorkers,
+    recent_logs: recentLogs,
+    cabang_list: cabangList,
+    stok_tersedia_kg: stokTersediaKg,
+    stok_bahan: stokBahan,
+    persiapan_list: persiapanList,
+    penjualan_list: penjualanList,
+    riwayat_produksi_cabang: cabangBatches,
+    wallet: wallet
+  };
+}
+
+/* ==================== DASHBOARD BOS & ADMIN ==================== */
+function handleGetDashboardBos(cabang) {
+  const allBatches = readSheetObjects('Batch_Produksi');
+  const allAbsen = safeReadSheetObjects('Absensi_Upah');
+  const allBranches = readSheetObjects('Pengaturan');
+  const allUsers = readSheetObjects('Users');
+  const allSales = safeReadSheetObjects('Penjualan');
+  const allExpenses = safeReadSheetObjects('Pengeluaran');
+  const allKasbon = safeReadSheetObjects('Kasbon');
+  const allPersiapan = safeReadSheetObjects('Log_Persiapan');
+  const allLogs = safeReadSheetObjects('Log_Bahan');
+
+  const isAll = cabang.toUpperCase() === 'SEMUA';
+  const batches = isAll ? allBatches : allBatches.filter(b => eqIgnoreCase(b.cabang, cabang));
+  const absens = isAll ? allAbsen : allAbsen.filter(a => eqIgnoreCase(a.cabang, cabang));
+  const sales = isAll ? allSales : allSales.filter(s => eqIgnoreCase(s.cabang, cabang));
+  const expenses = isAll ? allExpenses : allExpenses.filter(ex => eqIgnoreCase(ex.cabang, cabang));
+  const kasbons = isAll ? allKasbon : allKasbon.filter(k => eqIgnoreCase(k.cabang, cabang));
+  const persiapanFiltered = isAll
+    ? allPersiapan
+    : allPersiapan.filter(p => eqIgnoreCase(p.cabang, cabang) || eqIgnoreCase(p.penyetor_sumber, cabang));
+
+  let totalOpakKg = 0, totalSingkongKg = 0, totalJagungKg = 0, totalRusakKg = 0, totalUpahRp = 0;
+  let batchProses = 0, batchSelesai = 0;
+
+  batches.forEach(b => {
+    totalSingkongKg += toNum(b.total_singkong_kg);
+    totalJagungKg += toNum(b.total_jagung_kg);
+    totalRusakKg += toNum(b.singkong_rusak_kg);
+    if (String(b.status || '').toUpperCase() === 'PROSES') {
+      batchProses++;
+    } else {
+      batchSelesai++;
+      totalOpakKg += toNum(b.hasil_opak_kg);
+      totalUpahRp += toNum(b.total_upah_batch);
+    }
+  });
+
+  const totalPenjualanRp = sales.reduce((acc, s) => acc + toNum(s.total_rp), 0);
+  const totalPenjualanLunasRp = sales
+    .filter(s => String(s.status_bayar || 'LUNAS').toUpperCase() !== 'TEMPO')
+    .reduce((acc, s) => acc + toNum(s.total_rp), 0);
+  const totalPiutangRp = totalPenjualanRp - totalPenjualanLunasRp;
+  const totalPengeluaranRp = expenses.reduce((acc, ex) => acc + toNum(ex.jumlah_rp), 0);
+  const kasBersihRp = totalPenjualanLunasRp - totalPengeluaranRp;
+  const stokTersediaKg = computeBranchStock(cabang, allBranches, allBatches, allSales);
+  const stokBahan = computeMaterialStock(cabang, allPersiapan, allLogs);
+
+  const rekapMap = {};
+  absens.forEach(a => {
+    const key = String(a.username || a.nama_lengkap || '').trim();
+    if (!key) return;
+    if (!rekapMap[key]) {
+      rekapMap[key] = {
+        username: String(a.username || ''),
+        nama: String(a.nama_lengkap || a.username || key),
+        total_hari: 0,
+        total_upah: 0
+      };
+    }
+    rekapMap[key].total_hari += toNum(a.jumlah_hari_kerja);
+    rekapMap[key].total_upah += toNum(a.upah_diterima);
+  });
+
+  const payrollList = buildPayrollList(allUsers, allAbsen, allPersiapan, allKasbon);
+
+  return {
+    ringkasan: {
+      total_opak_kg: totalOpakKg,
+      total_bal: Math.floor(totalOpakKg / 5),
+      sisa_kg: totalOpakKg % 5,
+      total_singkong_kg: totalSingkongKg,
+      total_jagung_kg: totalJagungKg,
+      total_rusak_kg: totalRusakKg,
+      total_upah_rp: totalUpahRp,
+      batch_proses: batchProses,
+      batch_selesai: batchSelesai,
+      stok_tersedia_kg: stokTersediaKg,
+      total_penjualan_rp: totalPenjualanRp,
+      total_penjualan_lunas_rp: totalPenjualanLunasRp,
+      total_piutang_rp: totalPiutangRp,
+      total_pengeluaran_rp: totalPengeluaranRp,
+      kas_bersih_rp: kasBersihRp
+    },
+    rekap_upah_karyawan: Object.values(rekapMap),
+    riwayat_batch: batches,
+    cabang_list: allBranches.map(mapCabangConfig),
+    users_list: allUsers.map(u => ({
+      user_id: u.user_id,
+      username: u.username,
+      nama_lengkap: u.nama_lengkap || u.username,
+      role: String(u.role || 'KARYAWAN').toUpperCase(),
+      cabang: u.cabang || '',
+      status: String(u.status || 'AKTIF').toUpperCase()
+    })),
+    penjualan_list: sales.slice().reverse(),
+    pengeluaran_list: expenses.slice().reverse(),
+    kasbon_list: kasbons.slice().reverse(),
+    stok_bahan: stokBahan,
+    persiapan_list: enrichPersiapanList(persiapanFiltered, allLogs),
+    payroll_list: payrollList
+  };
+}
+
+/* ==================== PERSIAPAN BAHAN (KUPAS, REBUS, SETORAN MATANG, TRANSFER) ==================== */
+function handleRecordKupas(body) {
+  const cabang = String(body.cabang || 'Karang Sari').trim();
+  const tanggal = String(body.tanggal || Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss')).trim();
+  const beratSebelumKg = Math.max(0, toNum(body.berat_sebelum_kupas_kg));
+  const beratSetelahKg = Math.max(0, toNum(body.berat_setelah_kupas_kg));
+  const pekerjaUsername = String(body.pekerja_username || '').trim().toLowerCase();
+  const pekerjaNama = String(body.pekerja_nama || pekerjaUsername || 'Admin/Owner').trim();
+  const isTanpaUpah = Boolean(body.is_tanpa_upah);
+  const sumber = String(body.penyetor_sumber || ('Singkong Mentah ' + cabang)).trim();
+  const diinputOleh = String(body.diinput_oleh || '').trim();
+  const keterangan = String(body.keterangan || '').trim();
+
+  if (beratSetelahKg <= 0) return jsonErr('Berat setelah dikupas harus > 0 kg');
+  const susutKg = beratSebelumKg > beratSetelahKg ? (beratSebelumKg - beratSetelahKg) : 0;
+  const tarif = getTarifBahanForBranch(cabang).upahKupasPerKg;
+  const totalUpahRp = isTanpaUpah ? 0 : (beratSetelahKg * tarif);
+
+  const now = new Date();
+  const id = 'PRS-KPS-' + Utilities.formatDate(now, TZ, 'yyMMdd-HHmmss');
+  appendRowByHeaders('Log_Persiapan', {
+    id_persiapan: id,
+    tanggal: tanggal,
+    cabang: cabang,
+    tipe_aktivitas: 'KUPAS',
+    jenis_bahan: 'SINGKONG',
+    berat_sebelum_kupas_kg: beratSebelumKg,
+    berat_setelah_kupas_kg: beratSetelahKg,
+    berat_setelah_rebus_kg: 0,
+    susut_kg: susutKg,
+    pekerja_username: pekerjaUsername,
+    pekerja_nama: pekerjaNama,
+    is_tanpa_upah: isTanpaUpah ? 'YA' : 'TIDAK',
+    upah_per_kg: isTanpaUpah ? 0 : tarif,
+    total_upah_rp: totalUpahRp,
+    penyetor_sumber: sumber,
+    status: 'SELESAI',
+    diinput_oleh: diinputOleh,
+    keterangan: keterangan
+  });
+
+  return jsonOk({ id_persiapan: id, total_upah_rp: totalUpahRp }, 'Catatan kupas singkong tersimpan');
+}
+
+function handleRecordRebus(body) {
+  const cabang = String(body.cabang || 'Karang Sari').trim();
+  const tanggal = String(body.tanggal || Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss')).trim();
+  const jenisBahan = String(body.jenis_bahan || 'JAGUNG').trim().toUpperCase();
+  const beratAwalKg = Math.max(0, toNum(body.berat_awal_kg));
+  const beratSetelahRebusKg = Math.max(0, toNum(body.berat_setelah_rebus_kg));
+  const timbangSaatDiambil = Boolean(body.timbang_saat_diambil);
+  const ambilDariStokKupas = Boolean(body.ambil_dari_stok_kupas);
+  const pekerjaUsername = String(body.pekerja_username || '').trim().toLowerCase();
+  const pekerjaNama = String(body.pekerja_nama || pekerjaUsername || 'Admin/Owner').trim();
+  const isTanpaUpah = Boolean(body.is_tanpa_upah);
+  const diinputOleh = String(body.diinput_oleh || '').trim();
+  const keterangan = String(body.keterangan || '').trim();
+
+  if (!timbangSaatDiambil && beratSetelahRebusKg <= 0) {
+    return jsonErr('Isi berat setelah direbus (> 0 kg) atau pilih mode Timbang Saat Diambil');
+  }
+  if (timbangSaatDiambil && beratAwalKg <= 0) {
+    return jsonErr('Isi berat bahan awal yang masuk panci (> 0 kg)');
+  }
+
+  const tarif = getTarifBahanForBranch(cabang).upahRebusPerKg;
+  const status = timbangSaatDiambil ? 'MENUNGGU_TIMBANGAN' : 'SELESAI';
+  const tipeAktivitas = timbangSaatDiambil ? 'REBUS_TERBUKA' : 'REBUS_SELESAI';
+  const totalUpahRp = (status === 'SELESAI' && !isTanpaUpah) ? (beratSetelahRebusKg * tarif) : 0;
+
+  const now = new Date();
+  const id = 'PRS-RBS-' + Utilities.formatDate(now, TZ, 'yyMMdd-HHmmss');
+  appendRowByHeaders('Log_Persiapan', {
+    id_persiapan: id,
+    tanggal: tanggal,
+    cabang: cabang,
+    tipe_aktivitas: tipeAktivitas,
+    jenis_bahan: jenisBahan,
+    berat_sebelum_kupas_kg: jenisBahan === 'JAGUNG' ? beratAwalKg : 0,
+    berat_setelah_kupas_kg: (jenisBahan === 'SINGKONG' && ambilDariStokKupas) ? beratAwalKg : (jenisBahan === 'SINGKONG' ? beratAwalKg : 0),
+    berat_setelah_rebus_kg: status === 'SELESAI' ? beratSetelahRebusKg : 0,
+    susut_kg: 0,
+    pekerja_username: pekerjaUsername,
+    pekerja_nama: pekerjaNama,
+    is_tanpa_upah: isTanpaUpah ? 'YA' : 'TIDAK',
+    upah_per_kg: isTanpaUpah ? 0 : tarif,
+    total_upah_rp: totalUpahRp,
+    penyetor_sumber: ambilDariStokKupas ? 'Potong Stok Kupasan' : 'Olahan Langsung',
+    status: status,
+    diinput_oleh: diinputOleh,
+    keterangan: keterangan
+  });
+
+  return jsonOk(
+    { id_persiapan: id, status: status },
+    status === 'MENUNGGU_TIMBANGAN'
+      ? 'Panci rebusan dibuka — otomatis menghitung timbangan saat diambil cetak'
+      : 'Hasil rebusan disimpan & masuk stok siap cetak'
+  );
+}
+
+function handleFinalizeRebus(body) {
+  const idPersiapan = String(body.id_persiapan || '').trim();
+  const beratFinalKg = Math.max(0, toNum(body.berat_setelah_rebus_kg));
+  const catatanTambahan = String(body.keterangan || '').trim();
+  if (beratFinalKg <= 0) return jsonErr('Bobot matang final harus > 0 kg');
+
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Log_Persiapan');
+  if (!sh) return jsonErr('Sheet Log_Persiapan belum ada');
+  const rows = readSheetObjects('Log_Persiapan');
+  const target = rows.find(r => r.id_persiapan === idPersiapan);
+  if (!target) return jsonErr('Catatan rebusan tidak ditemukan');
+  if (String(target.status || '').toUpperCase() === 'SELESAI') {
+    return jsonErr('Catatan rebusan ini sudah diselesaikan sebelumnya');
+  }
+
+  const isTanpaUpah = String(target.is_tanpa_upah || '').toUpperCase() === 'YA';
+  const tarif = toNum(target.upah_per_kg) || getTarifBahanForBranch(target.cabang).upahRebusPerKg;
+  const totalUpahRp = isTanpaUpah ? 0 : (beratFinalKg * tarif);
+  const ketFinal = catatanTambahan
+    ? (target.keterangan ? target.keterangan + ' • ' + catatanTambahan : catatanTambahan)
+    : target.keterangan;
+
+  updateRowByHeaders(sh, target._row, {
+    tipe_aktivitas: 'REBUS_SELESAI',
+    berat_setelah_rebus_kg: beratFinalKg,
+    upah_per_kg: isTanpaUpah ? 0 : tarif,
+    total_upah_rp: totalUpahRp,
+    status: 'SELESAI',
+    keterangan: ketFinal
+  });
+
+  return jsonOk(
+    { berat_setelah_rebus_kg: beratFinalKg, total_upah_rp: totalUpahRp },
+    'Bobot matang ditetapkan & stok siap cetak diperbarui'
+  );
+}
+
+function handleRecordSetoranMatang(body) {
+  if (!isBossOrAdminRole(body.role)) {
+    return jsonErr('Hanya Bos atau Admin yang dapat mencatat setoran matang dari luar');
+  }
+  const cabang = String(body.cabang || 'Karang Sari').trim();
+  const tanggal = String(body.tanggal || Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss')).trim();
+  const jenisBahan = String(body.jenis_bahan || 'SINGKONG').trim().toUpperCase();
+  const penyetor = String(body.penyetor_sumber || 'Penyetor Luar').trim();
+  const beratMatangKg = Math.max(0, toNum(body.berat_setelah_rebus_kg));
+  const beliRp = Math.max(0, toNum(body.beli_rp));
+  const diinputOleh = String(body.diinput_oleh || '').trim();
+  const keterangan = String(body.keterangan || '').trim();
+
+  if (beratMatangKg <= 0) return jsonErr('Berat setoran matang harus > 0 kg');
+
+  const now = new Date();
+  const id = 'PRS-STR-' + Utilities.formatDate(now, TZ, 'yyMMdd-HHmmss');
+  appendRowByHeaders('Log_Persiapan', {
+    id_persiapan: id,
+    tanggal: tanggal,
+    cabang: cabang,
+    tipe_aktivitas: 'SETOR_REBUS',
+    jenis_bahan: jenisBahan,
+    berat_sebelum_kupas_kg: 0,
+    berat_setelah_kupas_kg: 0,
+    berat_setelah_rebus_kg: beratMatangKg,
+    susut_kg: 0,
+    pekerja_username: '',
+    pekerja_nama: penyetor,
+    is_tanpa_upah: 'YA',
+    upah_per_kg: 0,
+    total_upah_rp: 0,
+    penyetor_sumber: penyetor,
+    status: 'SELESAI',
+    diinput_oleh: diinputOleh,
+    keterangan: keterangan
+  });
+
+  if (beliRp > 0) {
+    appendRowByHeaders('Pengeluaran', {
+      id_pengeluaran: 'OUT-BHN-' + now.getTime(),
+      cabang: cabang,
+      tanggal: String(tanggal).slice(0, 10),
+      kategori: jenisBahan === 'JAGUNG' ? 'Jagung' : 'Singkong',
+      jumlah_rp: beliRp,
+      keterangan: 'Setoran matang ' + jenisBahan + ' ' + beratMatangKg + ' kg dr ' + penyetor + (keterangan ? ' (' + keterangan + ')' : ''),
+      diinput_oleh: diinputOleh
+    });
+  }
+
+  return jsonOk({ id_persiapan: id }, 'Setoran bahan matang ditambahkan ke stok siap cetak');
+}
+
+function handleTransferStokBahan(body) {
+  if (!isBossOrAdminRole(body.role)) {
+    return jsonErr('Hanya Bos atau Admin yang dapat mentransfer stok antar cabang');
+  }
+  const cabangAsal = String(body.cabang_asal || 'Pusat').trim();
+  const cabangTujuan = String(body.cabang_tujuan || '').trim();
+  const jenisBahan = String(body.jenis_bahan || 'SINGKONG').trim().toUpperCase();
+  const beratKg = Math.max(0, toNum(body.berat_kg));
+  const diinputOleh = String(body.diinput_oleh || '').trim();
+  const keterangan = String(body.keterangan || '').trim();
+
+  if (!cabangTujuan || eqIgnoreCase(cabangAsal, cabangTujuan)) {
+    return jsonErr('Pilih cabang tujuan yang berbeda dengan asal');
+  }
+  if (beratKg <= 0) return jsonErr('Berat transfer harus > 0 kg');
+
+  const now = new Date();
+  const id = 'PRS-TRF-' + Utilities.formatDate(now, TZ, 'yyMMdd-HHmmss');
+  appendRowByHeaders('Log_Persiapan', {
+    id_persiapan: id,
+    tanggal: Utilities.formatDate(now, TZ, 'yyyy-MM-dd HH:mm:ss'),
+    cabang: cabangAsal,
+    tipe_aktivitas: 'TRANSFER',
+    jenis_bahan: jenisBahan,
+    berat_sebelum_kupas_kg: 0,
+    berat_setelah_kupas_kg: 0,
+    berat_setelah_rebus_kg: beratKg,
+    susut_kg: 0,
+    pekerja_username: '',
+    pekerja_nama: cabangAsal + ' -> ' + cabangTujuan,
+    is_tanpa_upah: 'YA',
+    upah_per_kg: 0,
+    total_upah_rp: 0,
+    penyetor_sumber: cabangTujuan,
+    status: 'SELESAI',
+    diinput_oleh: diinputOleh,
+    keterangan: keterangan
+  });
+
+  return jsonOk({ id_persiapan: id }, 'Stok ' + jenisBahan + ' ' + beratKg + ' kg dipindahkan ke ' + cabangTujuan);
+}
+
+function handleDeletePersiapan(body) {
+  if (!isBossOrAdminRole(body.role)) {
+    return jsonErr('Hanya Bos atau Admin yang dapat menghapus catatan persiapan');
+  }
+  const id = String(body.id_persiapan || '').trim();
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Log_Persiapan');
+  if (!sh) return jsonErr('Sheet Log_Persiapan tidak ditemukan');
+  const target = readSheetObjects('Log_Persiapan').find(r => r.id_persiapan === id);
+  if (!target) return jsonErr('Catatan persiapan tidak ditemukan');
+  sh.deleteRow(target._row);
+  return jsonOk({}, 'Catatan persiapan dihapus');
+}
+
+/* ==================== PRODUKSI CETAK ==================== */
+function handleCreateBatch(body) {
+  const cabang = String(body.cabang || 'Karang Sari').trim();
+  const singkong = toNum(body.singkong_kg);
+  const jagung = toNum(body.jagung_kg);
+  const diinputOleh = String(body.diinput_oleh || '');
+  const sumberBahan = String(body.sumber_bahan || ('Gudang ' + cabang));
+  const keterangan = String(body.keterangan || '');
+
+  if (singkong <= 0 && jagung <= 0) return jsonErr('Isi minimal singkong atau jagung > 0 kg');
+
+  const now = new Date();
+  const batchId = 'BCH-' + Utilities.formatDate(now, TZ, 'yyMMdd-HHmm');
+  const tglMulai = Utilities.formatDate(now, TZ, 'yyyy-MM-dd HH:mm:ss');
+  const upahPerKg = getUpahPerKgForBranch(cabang);
+
+  appendRowByHeaders('Batch_Produksi', {
+    batch_id: batchId,
+    cabang: cabang,
+    tanggal_mulai: tglMulai,
+    tanggal_selesai: '',
+    status: 'PROSES',
+    total_singkong_kg: singkong,
+    total_jagung_kg: jagung,
+    singkong_rusak_kg: 0,
+    hasil_opak_kg: 0,
+    hasil_bal: 0,
+    sisa_kg: 0,
+    upah_per_kg: upahPerKg,
+    total_upah_batch: 0,
+    total_hadir_orang_hari: 0,
+    upah_per_orang_hari: 0,
+    keterangan: keterangan,
+    diselesaikan_oleh: ''
+  });
+
+  appendRowByHeaders('Log_Bahan', {
+    log_id: 'LOG-' + now.getTime(),
+    batch_id: batchId,
+    cabang: cabang,
+    timestamp: tglMulai,
+    diinput_oleh: diinputOleh,
+    sumber_bahan: sumberBahan,
+    singkong_kg: singkong,
+    jagung_kg: jagung,
+    jenis_pengambilan: 'Ambil Awal',
+    keterangan: keterangan
+  });
+
+  return jsonOk({ batch_id: batchId }, 'Produksi harian dimulai');
+}
+
+function handleAddMaterial(body) {
+  const batchId = String(body.batch_id || '').trim();
+  const singkong = toNum(body.singkong_kg);
+  const jagung = toNum(body.jagung_kg);
+  if (singkong <= 0 && jagung <= 0) return jsonErr('Jumlah tambahan harus > 0 kg');
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName('Batch_Produksi');
+  const rows = readSheetObjects('Batch_Produksi');
+  const target = rows.find(r => r.batch_id === batchId);
+  if (!target) return jsonErr('Batch tidak ditemukan: ' + batchId);
+  if (String(target.status).toUpperCase() !== 'PROSES') return jsonErr('Batch sudah selesai');
+
+  const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(h => String(h).trim());
+  const colSingkong = headers.indexOf('total_singkong_kg') + 1;
+  const colJagung = headers.indexOf('total_jagung_kg') + 1;
+
+  if (colSingkong > 0) sh.getRange(target._row, colSingkong).setValue(toNum(target.total_singkong_kg) + singkong);
+  if (colJagung > 0) sh.getRange(target._row, colJagung).setValue(toNum(target.total_jagung_kg) + jagung);
+
+  const now = new Date();
+  appendRowByHeaders('Log_Bahan', {
+    log_id: 'LOG-' + now.getTime(),
+    batch_id: batchId,
+    cabang: target.cabang,
+    timestamp: Utilities.formatDate(now, TZ, 'yyyy-MM-dd HH:mm:ss'),
+    diinput_oleh: String(body.diinput_oleh || ''),
+    sumber_bahan: String(body.sumber_bahan || ('Gudang ' + target.cabang)),
+    singkong_kg: singkong,
+    jagung_kg: jagung,
+    jenis_pengambilan: String(body.jenis_pengambilan || 'Tambahan Adonan Encer'),
+    keterangan: String(body.keterangan || '')
+  });
+
+  return jsonOk({}, 'Bahan susulan ditambahkan');
+}
+
+function handleCompleteBatch(body) {
+  const batchId = String(body.batch_id || '').trim();
+  const hasilOpakKg = toNum(body.hasil_opak_kg);
+  const singkongRusakKg = toNum(body.singkong_rusak_kg);
+  const pekerja = Array.isArray(body.pekerja) ? body.pekerja : [];
+  if (hasilOpakKg <= 0) return jsonErr('Hasil opak kering harus > 0 kg');
+  if (pekerja.length === 0) return jsonErr('Pilih minimal 1 karyawan hadir');
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName('Batch_Produksi');
+  const rows = readSheetObjects('Batch_Produksi');
+  const target = rows.find(r => r.batch_id === batchId);
+  if (!target) return jsonErr('Batch tidak ditemukan');
+  if (String(target.status).toUpperCase() !== 'PROSES') return jsonErr('Batch sudah selesai sebelumnya');
+
+  const upahPerKg = toNum(target.upah_per_kg) || getUpahPerKgForBranch(target.cabang);
+  const totalHadir = pekerja.reduce((sum, p) => sum + (toNum(p.jumlah_hari_kerja) || 1), 0);
+  const totalUpahBatch = hasilOpakKg * upahPerKg;
+  const upahPerOrangHari = totalHadir > 0 ? (totalUpahBatch / totalHadir) : 0;
+  const hasilBal = Math.floor(hasilOpakKg / 5);
+  const sisaKg = hasilOpakKg % 5;
+
+  const now = new Date();
+  const tglSelesai = Utilities.formatDate(now, TZ, 'yyyy-MM-dd HH:mm:ss');
+
+  updateRowByHeaders(sh, target._row, {
+    tanggal_selesai: tglSelesai,
+    status: 'SELESAI',
+    singkong_rusak_kg: singkongRusakKg,
+    hasil_opak_kg: hasilOpakKg,
+    hasil_bal: hasilBal,
+    sisa_kg: sisaKg,
+    upah_per_kg: upahPerKg,
+    total_upah_batch: totalUpahBatch,
+    total_hadir_orang_hari: totalHadir,
+    upah_per_orang_hari: upahPerOrangHari,
+    keterangan: String(body.catatan || target.keterangan || ''),
+    diselesaikan_oleh: String(body.diselesaikan_oleh || '')
+  });
+
+  pekerja.forEach((p, idx) => {
+    const hari = toNum(p.jumlah_hari_kerja) || 1;
+    appendRowByHeaders('Absensi_Upah', {
+      id_absen: 'ABS-' + now.getTime() + '-' + idx,
+      batch_id: batchId,
+      cabang: target.cabang,
+      tanggal: Utilities.formatDate(now, TZ, 'yyyy-MM-dd'),
+      username: String(p.username || ''),
+      nama_lengkap: String(p.nama_lengkap || p.username || ''),
+      jumlah_hari_kerja: hari,
+      upah_diterima: upahPerOrangHari * hari
+    });
+  });
+
+  return jsonOk({
+    hasil_bal: hasilBal,
+    sisa_kg: sisaKg,
+    total_upah_batch: totalUpahBatch
+  }, 'Produksi selesai & upah karyawan tercatat');
+}
+
+/* ==================== PENJUALAN & PENGELUARAN ==================== */
+function handleCreateSale(body) {
+  const cabang = String(body.cabang || 'Karang Sari').trim();
+  const tanggal = String(body.tanggal || Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd')).trim();
+  const pembeli = String(body.pembeli || 'Pembeli Umum').trim();
+  const jumlahBal = Math.max(0, Math.floor(toNum(body.jumlah_bal)));
+  const jumlahKgEceran = Math.max(0, toNum(body.jumlah_kg_eceran));
+  const totalKg = (jumlahBal * 5) + jumlahKgEceran;
+  const hargaPerKg = toNum(body.harga_per_kg);
+  const totalRp = totalKg * hargaPerKg;
+  const statusBayar = String(body.status_bayar || 'LUNAS').toUpperCase();
+  const keterangan = String(body.keterangan || '').trim();
+  const diinputOleh = String(body.diinput_oleh || '').trim();
+
+  if (totalKg <= 0) return jsonErr('Total kg penjualan harus > 0');
+  if (hargaPerKg <= 0) return jsonErr('Harga per kg harus > 0');
+
+  const idPenjualan = 'JUAL-' + Utilities.formatDate(new Date(), TZ, 'yyMMdd-HHmmss');
+  appendRowByHeaders('Penjualan', {
+    id_penjualan: idPenjualan,
+    cabang: cabang,
+    tanggal: tanggal,
+    pembeli: pembeli,
+    jumlah_bal: jumlahBal,
+    jumlah_kg_eceran: jumlahKgEceran,
+    total_kg: totalKg,
+    harga_per_kg: hargaPerKg,
+    total_rp: totalRp,
+    status_bayar: statusBayar,
+    keterangan: keterangan,
+    diinput_oleh: diinputOleh
+  });
+
+  return jsonOk({ id_penjualan: idPenjualan }, 'Penjualan berhasil dicatat');
+}
+
+function handleMarkSalePaid(body) {
+  const idPenjualan = String(body.id_penjualan || '').trim();
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Penjualan');
+  if (!sh) return jsonErr('Sheet Penjualan tidak ditemukan');
+  const target = readSheetObjects('Penjualan').find(r => r.id_penjualan === idPenjualan);
+  if (!target) return jsonErr('Data penjualan tidak ditemukan');
+  updateRowByHeaders(sh, target._row, { status_bayar: 'LUNAS' });
+  return jsonOk({}, 'Penjualan ditandai LUNAS');
+}
+
+function handleDeleteSale(body) {
+  if (!isBossOnlyRole(body.role)) return jsonErr('Hanya Bos yang dapat menghapus penjualan');
+  const idPenjualan = String(body.id_penjualan || '').trim();
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Penjualan');
+  if (!sh) return jsonErr('Sheet Penjualan tidak ditemukan');
+  const target = readSheetObjects('Penjualan').find(r => r.id_penjualan === idPenjualan);
+  if (!target) return jsonErr('Data penjualan tidak ditemukan');
+  sh.deleteRow(target._row);
+  return jsonOk({}, 'Penjualan berhasil dihapus');
+}
+
+function handleCreateExpense(body) {
+  if (!isBossOrAdminRole(body.role)) return jsonErr('Hanya Bos/Admin yang dapat mencatat pengeluaran');
+  const cabang = String(body.cabang || 'Karang Sari').trim();
+  const tanggal = String(body.tanggal || Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd')).trim();
+  const kategori = String(body.kategori || 'Lain-lain').trim();
+  const jumlahRp = toNum(body.jumlah_rp);
+  const keterangan = String(body.keterangan || '').trim();
+  const diinputOleh = String(body.diinput_oleh || '').trim();
+  if (jumlahRp <= 0) return jsonErr('Nominal pengeluaran harus > Rp 0');
+
+  const id = 'OUT-' + Utilities.formatDate(new Date(), TZ, 'yyMMdd-HHmmss');
+  appendRowByHeaders('Pengeluaran', {
+    id_pengeluaran: id,
+    cabang: cabang,
+    tanggal: tanggal,
+    kategori: kategori,
+    jumlah_rp: jumlahRp,
+    keterangan: keterangan,
+    diinput_oleh: diinputOleh
+  });
+  return jsonOk({ id_pengeluaran: id }, 'Pengeluaran berhasil dicatat');
+}
+
+function handleDeleteExpense(body) {
+  if (!isBossOnlyRole(body.role)) return jsonErr('Hanya Bos yang dapat menghapus pengeluaran');
+  const id = String(body.id_pengeluaran || '').trim();
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Pengeluaran');
+  if (!sh) return jsonErr('Sheet Pengeluaran tidak ditemukan');
+  const target = readSheetObjects('Pengeluaran').find(r => r.id_pengeluaran === id);
+  if (!target) return jsonErr('Data pengeluaran tidak ditemukan');
+  sh.deleteRow(target._row);
+  return jsonOk({}, 'Pengeluaran dihapus');
+}
+
+/* ==================== BON, KASBON & PAYROLL ==================== */
+function handleRequestKasbon(body) {
+  const cabang = String(body.cabang || 'Karang Sari').trim();
+  const username = String(body.username || '').trim();
+  const namaLengkap = String(body.nama_lengkap || username).trim();
+  const jumlahRp = toNum(body.jumlah_rp);
+  const keterangan = String(body.keterangan || '').trim();
+  if (!username) return jsonErr('Username tidak valid');
+  if (jumlahRp <= 0) return jsonErr('Nominal bon harus > Rp 0');
+
+  const now = new Date();
+  const idKasbon = 'BON-' + Utilities.formatDate(now, TZ, 'yyMMdd-HHmmss');
+  appendRowByHeaders('Kasbon', {
+    id_kasbon: idKasbon,
+    cabang: cabang,
+    tanggal: Utilities.formatDate(now, TZ, 'yyyy-MM-dd'),
+    username: username,
+    nama_lengkap: namaLengkap,
+    jumlah_rp: jumlahRp,
+    keterangan: keterangan,
+    status: 'MENUNGGU',
+    diproses_oleh: '',
+    tanggal_proses: ''
+  });
+  return jsonOk({ id_kasbon: idKasbon }, 'Pengajuan bon terkirim ke Bos');
+}
+
+function handleProcessKasbon(body) {
+  if (!isBossOrAdminRole(body.role)) return jsonErr('Hanya Bos/Admin yang dapat memproses pengajuan bon');
+  const idKasbon = String(body.id_kasbon || '').trim();
+  const keputusan = String(body.keputusan || '').toUpperCase();
+  const diprosesOleh = String(body.diproses_oleh || 'Bos').trim();
+  if (keputusan !== 'DISETUJUI' && keputusan !== 'DITOLAK') {
+    return jsonErr('Keputusan tidak valid');
+  }
+
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Kasbon');
+  if (!sh) return jsonErr('Sheet Kasbon tidak ditemukan');
+  const target = readSheetObjects('Kasbon').find(r => r.id_kasbon === idKasbon);
+  if (!target) return jsonErr('Data bon tidak ditemukan');
+  if (String(target.status || '').toUpperCase() !== 'MENUNGGU') {
+    return jsonErr('Pengajuan bon ini sudah diproses sebelumnya');
+  }
+
+  const now = new Date();
+  const tglProses = Utilities.formatDate(now, TZ, 'yyyy-MM-dd HH:mm');
+  updateRowByHeaders(sh, target._row, {
+    status: keputusan,
+    diproses_oleh: diprosesOleh,
+    tanggal_proses: tglProses
+  });
+
+  if (keputusan === 'DISETUJUI') {
+    appendRowByHeaders('Pengeluaran', {
+      id_pengeluaran: 'OUT-BON-' + now.getTime(),
+      cabang: target.cabang,
+      tanggal: Utilities.formatDate(now, TZ, 'yyyy-MM-dd'),
+      kategori: 'Gaji Karyawan',
+      jumlah_rp: toNum(target.jumlah_rp),
+      keterangan: 'Bon/Gaji ' + (target.nama_lengkap || target.username) + (target.keterangan ? ' (' + target.keterangan + ')' : ''),
+      diinput_oleh: diprosesOleh
+    });
+  }
+
+  return jsonOk({}, keputusan === 'DISETUJUI' ? 'Bon disetujui & saldo gaji dipotong' : 'Pengajuan bon ditolak');
+}
+
+function handlePayWorkerSalary(body) {
+  if (!isBossOrAdminRole(body.role)) {
+    return jsonErr('Hanya Bos atau Admin yang dapat mencatat pembayaran gaji Payroll');
+  }
+  const username = String(body.username || '').trim().toLowerCase();
+  const namaLengkap = String(body.nama_lengkap || username).trim();
+  const cabang = String(body.cabang || 'Karang Sari').trim();
+  const jumlahRp = toNum(body.jumlah_rp);
+  const keterangan = String(body.keterangan || 'Pembayaran gaji Payroll').trim();
+  const diprosesOleh = String(body.diproses_oleh || 'Bos').trim();
+
+  if (!username) return jsonErr('Pekerja wajib dipilih');
+  if (jumlahRp <= 0) return jsonErr('Nominal pembayaran gaji harus > Rp 0');
+
+  const now = new Date();
+  const idPay = 'PAY-' + Utilities.formatDate(now, TZ, 'yyMMdd-HHmmss');
+  const tgl = Utilities.formatDate(now, TZ, 'yyyy-MM-dd');
+  const tglProses = Utilities.formatDate(now, TZ, 'yyyy-MM-dd HH:mm');
+
+  appendRowByHeaders('Kasbon', {
+    id_kasbon: idPay,
+    cabang: cabang,
+    tanggal: tgl,
+    username: username,
+    nama_lengkap: namaLengkap,
+    jumlah_rp: jumlahRp,
+    keterangan: '[Payroll] ' + keterangan,
+    status: 'DISETUJUI',
+    diproses_oleh: diprosesOleh,
+    tanggal_proses: tglProses
+  });
+
+  appendRowByHeaders('Pengeluaran', {
+    id_pengeluaran: 'OUT-PAY-' + now.getTime(),
+    cabang: cabang,
+    tanggal: tgl,
+    kategori: 'Gaji Karyawan',
+    jumlah_rp: jumlahRp,
+    keterangan: 'Bayar Gaji Payroll: ' + namaLengkap + ' (' + keterangan + ')',
+    diinput_oleh: diprosesOleh
+  });
+
+  return jsonOk({ id_kasbon: idPay }, 'Pembayaran gaji ' + namaLengkap + ' berhasil dicatat');
+}
+
+/* ==================== KELOLA CABANG & KARYAWAN ==================== */
+function handleSaveBranch(body) {
+  if (!isBossOnlyRole(body.role)) return jsonErr('Hanya Bos yang dapat mengelola cabang');
+  const cabang = String(body.cabang || '').trim();
+  const upahPerKg = toNum(body.upah_per_kg) || 2300;
+  const stokAwalKg = toNum(body.stok_awal_kg);
+  const upahKupasPerKg = toNum(body.upah_kupas_per_kg) || 300;
+  const upahRebusPerKg = toNum(body.upah_rebus_per_kg) || 250;
+  const isEdit = Boolean(body.is_edit);
+  const oldCabang = String(body.old_cabang || cabang).trim();
+  if (!cabang) return jsonErr('Nama cabang wajib diisi');
+
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Pengaturan');
+  const rows = readSheetObjects('Pengaturan');
+  const matchKey = isEdit ? oldCabang : cabang;
+  const existing = rows.find(r => eqIgnoreCase(r.cabang, matchKey));
+
+  const payload = {
+    cabang: cabang,
+    upah_per_kg: upahPerKg,
+    stok_awal_kg: stokAwalKg,
+    upah_kupas_per_kg: upahKupasPerKg,
+    upah_rebus_per_kg: upahRebusPerKg
+  };
+
+  if (existing) {
+    updateRowByHeaders(sh, existing._row, payload);
+    return jsonOk({}, 'Pengaturan cabang & tarif diperbarui');
+  } else {
+    appendRowByHeaders('Pengaturan', payload);
+    return jsonOk({}, 'Cabang baru berhasil ditambahkan');
+  }
+}
+
+function handleSaveUser(body) {
+  if (!isBossOnlyRole(body.role)) return jsonErr('Hanya Bos yang dapat mengelola akun');
+  const userId = String(body.user_id || '').trim();
+  const username = String(body.username || '').trim().toLowerCase();
+  const password = String(body.password || '');
+  const namaLengkap = String(body.nama_lengkap || '').trim();
+  const roleUser = String(body.role_user || 'KARYAWAN').toUpperCase();
+  const cabang = String(body.cabang || 'Karang Sari').trim();
+  const status = String(body.status || 'AKTIF').toUpperCase();
+  const isEdit = Boolean(body.is_edit);
+
+  if (!username || !namaLengkap) return jsonErr('Username dan nama lengkap wajib diisi');
+
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Users');
+  const rows = readSheetObjects('Users');
+
+  if (isEdit) {
+    const existing = rows.find(r => (userId && r.user_id === userId) || eqIgnoreCase(r.username, username));
+    if (!existing) return jsonErr('Akun tidak ditemukan');
+    const updates = {
+      nama_lengkap: namaLengkap,
+      role: roleUser,
+      cabang: cabang,
+      status: status
+    };
+    if (password.trim().length > 0) updates.password = password;
+    updateRowByHeaders(sh, existing._row, updates);
+    return jsonOk({}, 'Akun pengguna diperbarui');
+  } else {
+    if (!password) return jsonErr('Password wajib diisi untuk akun baru');
+    if (rows.some(r => eqIgnoreCase(r.username, username))) {
+      return jsonErr('Username sudah digunakan');
+    }
+    const newId = 'USR-' + (rows.length + 1) + '-' + String(new Date().getTime()).slice(-4);
+    appendRowByHeaders('Users', {
+      user_id: newId,
+      username: username,
+      password: password,
+      nama_lengkap: namaLengkap,
+      role: roleUser,
+      cabang: cabang,
+      status: status
+    });
+    return jsonOk({}, 'Akun pengguna baru ditambahkan');
+  }
+}
+
+/* ==================== HELPER STOK, WALLET & PAYROLL ==================== */
+function computeMaterialStock(cabang, allPersiapan, allLogs) {
+  const isAll = cabang.toUpperCase() === 'SEMUA';
+  let singkongKupas = 0;
+  let singkongRebusSiap = 0;
+  let jagungRebusSiap = 0;
+
+  allPersiapan.forEach(p => {
+    const tipe = String(p.tipe_aktivitas || '').toUpperCase();
+    const jenis = String(p.jenis_bahan || 'SINGKONG').toUpperCase();
+    const status = String(p.status || 'SELESAI').toUpperCase();
+    const matchOrigin = isAll || eqIgnoreCase(p.cabang, cabang);
+    const matchTarget = isAll || eqIgnoreCase(p.penyetor_sumber, cabang);
+
+    if (tipe === 'KUPAS' && matchOrigin) {
+      singkongKupas += toNum(p.berat_setelah_kupas_kg);
+    } else if ((tipe === 'REBUS_SELESAI' || tipe === 'REBUS_TERBUKA') && matchOrigin) {
+      if (jenis === 'SINGKONG' && String(p.penyetor_sumber || '').indexOf('Potong Stok') >= 0) {
+        singkongKupas -= toNum(p.berat_setelah_kupas_kg);
+      }
+      if (status === 'SELESAI') {
+        if (jenis === 'JAGUNG') jagungRebusSiap += toNum(p.berat_setelah_rebus_kg);
+        else singkongRebusSiap += toNum(p.berat_setelah_rebus_kg);
+      }
+    } else if (tipe === 'SETOR_REBUS' && matchOrigin) {
+      if (jenis === 'JAGUNG') jagungRebusSiap += toNum(p.berat_setelah_rebus_kg);
+      else singkongRebusSiap += toNum(p.berat_setelah_rebus_kg);
+    } else if (tipe === 'TRANSFER') {
+      const qty = toNum(p.berat_setelah_rebus_kg);
+      if (!isAll) {
+        if (matchOrigin) {
+          if (jenis === 'JAGUNG') jagungRebusSiap -= qty;
+          else singkongRebusSiap -= qty;
+        }
+        if (matchTarget) {
+          if (jenis === 'JAGUNG') jagungRebusSiap += qty;
+          else singkongRebusSiap += qty;
+        }
+      }
+    }
+  });
+
+  allLogs.forEach(l => {
+    if (!isAll && !eqIgnoreCase(l.cabang, cabang)) return;
+    const sumber = String(l.sumber_bahan || '').toLowerCase();
+    if (sumber.indexOf('supplier') >= 0 || sumber.indexOf('beli') >= 0) return;
+    singkongRebusSiap -= toNum(l.singkong_kg);
+    jagungRebusSiap -= toNum(l.jagung_kg);
+  });
+
+  return {
+    cabang: cabang,
+    singkong_kupas_kg: Math.max(0, singkongKupas),
+    singkong_rebus_siap_kg: Math.max(0, singkongRebusSiap),
+    jagung_rebus_siap_kg: Math.max(0, jagungRebusSiap)
+  };
+}
+
+function enrichPersiapanList(list, allLogs) {
+  return list.slice().reverse().map(p => {
+    const tipe = String(p.tipe_aktivitas || '').toUpperCase();
+    const status = String(p.status || 'SELESAI').toUpperCase();
+    let terambilKg = 0;
+    let jumlahAmbil = 0;
+
+    if (status === 'MENUNGGU_TIMBANGAN' || tipe === 'REBUS_TERBUKA') {
+      const openTs = String(p.tanggal || '');
+      const jenis = String(p.jenis_bahan || 'JAGUNG').toUpperCase();
+      allLogs.forEach(l => {
+        if (!eqIgnoreCase(l.cabang, p.cabang)) return;
+        const sumber = String(l.sumber_bahan || '').toLowerCase();
+        if (sumber.indexOf('supplier') >= 0 || sumber.indexOf('beli') >= 0) return;
+        if (String(l.timestamp || '') >= openTs) {
+          const qty = jenis === 'JAGUNG' ? toNum(l.jagung_kg) : toNum(l.singkong_kg);
+          if (qty > 0) {
+            terambilKg += qty;
+            jumlahAmbil++;
+          }
+        }
+      });
+    }
+
+    return Object.assign({}, p, {
+      terambil_cetak_kg: terambilKg,
+      jumlah_ambil_cetak: jumlahAmbil
+    });
+  });
+}
+
+function buildWorkerWallet(username) {
+  const cleanUser = String(username || '').trim().toLowerCase();
+  const absens = safeReadSheetObjects('Absensi_Upah').filter(a =>
+    String(a.username || '').trim().toLowerCase() === cleanUser
+  );
+  const persiapans = safeReadSheetObjects('Log_Persiapan').filter(p =>
+    String(p.pekerja_username || '').trim().toLowerCase() === cleanUser &&
+    String(p.is_tanpa_upah || '').toUpperCase() !== 'YA' &&
+    String(p.status || 'SELESAI').toUpperCase() === 'SELESAI' &&
+    toNum(p.total_upah_rp) > 0
+  );
+  const kasbons = safeReadSheetObjects('Kasbon').filter(k =>
+    String(k.username || '').trim().toLowerCase() === cleanUser
+  );
+
+  let totalUpahRp = 0;
+  let totalBonDisetujuiRp = 0;
+  const txList = [];
+
+  absens.forEach(a => {
+    const upah = toNum(a.upah_diterima);
+    totalUpahRp += upah;
+    txList.push({
+      id: a.id_absen || ('UPAH-' + a._row),
+      tanggal: String(a.tanggal || ''),
+      tipe: 'UPAH',
+      judul: 'Upah Cetak (' + (toNum(a.jumlah_hari_kerja) || 1) + ' hr)',
+      keterangan: 'Produksi cabang ' + (a.cabang || ''),
+      nominal_rp: upah,
+      status: 'MASUK',
+      cabang: String(a.cabang || '')
+    });
+  });
+
+  persiapans.forEach(p => {
+    const upah = toNum(p.total_upah_rp);
+    const tipe = String(p.tipe_aktivitas || '').toUpperCase();
+    const isKupas = tipe === 'KUPAS';
+    const kg = isKupas ? toNum(p.berat_setelah_kupas_kg) : toNum(p.berat_setelah_rebus_kg);
+    const jenisLabel = String(p.jenis_bahan || 'SINGKONG');
+    totalUpahRp += upah;
+    txList.push({
+      id: p.id_persiapan || ('PRS-' + p._row),
+      tanggal: String(p.tanggal || '').slice(0, 10),
+      tipe: 'UPAH',
+      judul: isKupas ? ('Upah Kupas Singkong (' + kg + ' kg)') : ('Upah Rebus ' + jenisLabel + ' (' + kg + ' kg)'),
+      keterangan: p.keterangan ? String(p.keterangan) : ('Persiapan cabang ' + (p.cabang || '')),
+      nominal_rp: upah,
+      status: 'MASUK',
+      cabang: String(p.cabang || '')
+    });
+  });
+
+  kasbons.forEach(k => {
+    const nominal = toNum(k.jumlah_rp);
+    const st = String(k.status || 'MENUNGGU').toUpperCase();
+    if (st === 'DISETUJUI') totalBonDisetujuiRp += nominal;
+    const isPayroll = String(k.keterangan || '').indexOf('[Payroll]') >= 0;
+    txList.push({
+      id: k.id_kasbon || ('BON-' + k._row),
+      tanggal: String(k.tanggal || ''),
+      tipe: 'BON',
+      judul: isPayroll ? 'Pembayaran Gaji Payroll' : 'Pengajuan Bon / Gaji',
+      keterangan: String(k.keterangan || ''),
+      nominal_rp: nominal,
+      status: st,
+      cabang: String(k.cabang || '')
+    });
+  });
+
+  txList.sort((a, b) => String(b.tanggal).localeCompare(String(a.tanggal)));
+
+  return {
+    total_upah_rp: totalUpahRp,
+    total_bon_disetujui_rp: totalBonDisetujuiRp,
+    saldo_tersedia_rp: totalUpahRp - totalBonDisetujuiRp,
+    transaksi_list: txList
+  };
+}
+
+function buildPayrollList(allUsers, allAbsen, allPersiapan, allKasbon) {
+  const map = {};
+
+  function ensureWorker(username, nama, role, cabang) {
+    const key = String(username || '').trim().toLowerCase();
+    if (!key) return null;
+    if (!map[key]) {
+      map[key] = {
+        username: key,
+        nama_lengkap: nama || key,
+        role: String(role || 'KARYAWAN').toUpperCase(),
+        cabang: cabang || 'Karang Sari',
+        upah_cetak_rp: 0,
+        upah_kupas_rp: 0,
+        upah_rebus_rp: 0,
+        total_upah_rp: 0,
+        total_bon_dibayar_rp: 0,
+        sisa_gaji_rp: 0
+      };
+    }
+    return map[key];
+  }
+
+  allUsers.forEach(u => {
+    const r = String(u.role || 'KARYAWAN').toUpperCase();
+    if (r === 'BOS') return;
+    ensureWorker(u.username, u.nama_lengkap, r, u.cabang);
+  });
+
+  allAbsen.forEach(a => {
+    const w = ensureWorker(a.username, a.nama_lengkap, 'KARYAWAN', a.cabang);
+    if (!w) return;
+    w.upah_cetak_rp += toNum(a.upah_diterima);
+  });
+
+  allPersiapan.forEach(p => {
+    if (String(p.is_tanpa_upah || '').toUpperCase() === 'YA') return;
+    if (String(p.status || 'SELESAI').toUpperCase() !== 'SELESAI') return;
+    const upah = toNum(p.total_upah_rp);
+    if (upah <= 0) return;
+    const w = ensureWorker(p.pekerja_username, p.pekerja_nama, 'PERSIAPAN', p.cabang);
+    if (!w) return;
+    if (String(p.tipe_aktivitas || '').toUpperCase() === 'KUPAS') {
+      w.upah_kupas_rp += upah;
+    } else {
+      w.upah_rebus_rp += upah;
+    }
+  });
+
+  allKasbon.forEach(k => {
+    if (String(k.status || '').toUpperCase() !== 'DISETUJUI') return;
+    const w = ensureWorker(k.username, k.nama_lengkap, 'KARYAWAN', k.cabang);
+    if (!w) return;
+    w.total_bon_dibayar_rp += toNum(k.jumlah_rp);
+  });
+
+  return Object.values(map).map(w => {
+    w.total_upah_rp = w.upah_cetak_rp + w.upah_kupas_rp + w.upah_rebus_rp;
+    w.sisa_gaji_rp = w.total_upah_rp - w.total_bon_dibayar_rp;
+    return w;
+  }).sort((a, b) => b.sisa_gaji_rp - a.sisa_gaji_rp);
+}
+
+function mapWorkerItem(u) {
+  return {
+    username: u.username,
+    nama_lengkap: u.nama_lengkap || u.username,
+    cabang: u.cabang || ''
+  };
+}
+
+function mapCabangConfig(c) {
+  return {
+    cabang: c.cabang,
+    upah_per_kg: toNum(c.upah_per_kg),
+    stok_awal_kg: toNum(c.stok_awal_kg),
+    upah_kupas_per_kg: toNum(c.upah_kupas_per_kg) || 300,
+    upah_rebus_per_kg: toNum(c.upah_rebus_per_kg) || 250
+  };
+}
+
+function computeBranchStock(cabang, branches, batches, sales) {
+  const isAll = cabang.toUpperCase() === 'SEMUA';
+  const stokAwal = (isAll ? branches : branches.filter(b => eqIgnoreCase(b.cabang, cabang)))
+    .reduce((sum, b) => sum + toNum(b.stok_awal_kg), 0);
+
+  const totalProduksi = (isAll ? batches : batches.filter(b => eqIgnoreCase(b.cabang, cabang)))
+    .filter(b => String(b.status || '').toUpperCase() !== 'PROSES')
+    .reduce((sum, b) => sum + toNum(b.hasil_opak_kg), 0);
+
+  const totalTerjual = (isAll ? sales : sales.filter(s => eqIgnoreCase(s.cabang, cabang)))
+    .reduce((sum, s) => sum + toNum(s.total_kg), 0);
+
+  return Math.max(0, stokAwal + totalProduksi - totalTerjual);
+}
+
+function getUpahPerKgForBranch(cabang) {
+  const branches = safeReadSheetObjects('Pengaturan');
+  const found = branches.find(b => eqIgnoreCase(b.cabang, cabang));
+  return found ? (toNum(found.upah_per_kg) || 2300) : 2300;
+}
+
+function getTarifBahanForBranch(cabang) {
+  const branches = safeReadSheetObjects('Pengaturan');
+  const found = branches.find(b => eqIgnoreCase(b.cabang, cabang));
+  return {
+    upahKupasPerKg: found ? (toNum(found.upah_kupas_per_kg) || 300) : 300,
+    upahRebusPerKg: found ? (toNum(found.upah_rebus_per_kg) || 250) : 250
+  };
+}
+
+function isBossOnlyRole(role) {
+  const r = String(role || '').trim().toUpperCase();
+  return r === 'BOS';
+}
+
+function isBossOrAdminRole(role) {
+  const r = String(role || '').trim().toUpperCase();
+  return r === 'BOS' || r === 'ADMIN';
+}
+
+function eqIgnoreCase(a, b) {
+  return String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+}
+
+function toNum(v) {
+  if (typeof v === 'number') return isNaN(v) ? 0 : v;
+  const n = parseFloat(String(v || '').replace(',', '.'));
+  return isNaN(n) ? 0 : n;
+}
+
+function safeReadSheetObjects(sheetName) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss.getSheetByName(sheetName)) return [];
+  return readSheetObjects(sheetName);
+}
+
+function readSheetObjects(sheetName) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName(sheetName);
+  if (!sh) throw new Error('Sheet "' + sheetName + '" tidak ditemukan');
+  const lastRow = sh.getLastRow();
+  const lastCol = sh.getLastColumn();
+  if (lastRow < 2 || lastCol < 1) return [];
+  const values = sh.getRange(1, 1, lastRow, lastCol).getValues();
+  const headers = values[0].map(h => String(h).trim());
+  const out = [];
+  for (let r = 1; r < values.length; r++) {
+    const rowArr = values[r];
+    if (rowArr.every(cell => cell === '' || cell === null)) continue;
+    const obj = { _row: r + 1 };
+    headers.forEach((h, c) => {
+      if (h) obj[h] = rowArr[c];
+    });
+    out.push(obj);
+  }
+  return out;
+}
+
+function appendRowByHeaders(sheetName, dataObj) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName(sheetName);
+  if (!sh) throw new Error('Sheet "' + sheetName + '" belum dibuat. Jalankan setupSheetsV3 terlebih dahulu.');
+  const lastCol = sh.getLastColumn();
+  const headers = sh.getRange(1, 1, 1, lastCol).getValues()[0].map(h => String(h).trim());
+  const row = headers.map(h => (h in dataObj ? dataObj[h] : ''));
+  sh.appendRow(row);
+}
+
+function updateRowByHeaders(sh, rowNum, updates) {
+  const lastCol = sh.getLastColumn();
+  const headers = sh.getRange(1, 1, 1, lastCol).getValues()[0].map(h => String(h).trim());
+  Object.keys(updates).forEach(key => {
+    const colIdx = headers.indexOf(key);
+    if (colIdx >= 0) {
+      sh.getRange(rowNum, colIdx + 1).setValue(updates[key]);
+    }
+  });
+}
+
+function jsonOk(data, message) {
+  return ContentService
+    .createTextOutput(JSON.stringify({ status: 'success', message: message || 'OK', data: data || {} }))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function jsonErr(message) {
+  return ContentService
+    .createTextOutput(JSON.stringify({ status: 'error', message: message }))
+    .setMimeType(ContentService.MimeType.JSON);
+}

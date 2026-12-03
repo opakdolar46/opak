@@ -1,0 +1,6 @@
+{
+  "name": "OPak Dolar — Dashboard Eksekutif",
+  "description": "Dashboard manajemen eksekutif real-time yang terhubung langsung ke Google Sheets OPak Dolar dan Google Drive.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
